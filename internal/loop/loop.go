@@ -1,0 +1,495 @@
+// Package loop is the fbloop poller: it reads watched threads, routes new
+// feedback, resumes the owning Crush session, and alerts the owner.
+package loop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/daltoniam/fbloop/internal/agent"
+	"github.com/daltoniam/fbloop/internal/config"
+	"github.com/daltoniam/fbloop/internal/decide"
+	"github.com/daltoniam/fbloop/internal/notify"
+	"github.com/daltoniam/fbloop/internal/slack"
+	"github.com/daltoniam/fbloop/internal/state"
+)
+
+// Decider routes a batch of feedback.
+type Decider interface {
+	Decide(ctx context.Context, req decide.Request, th decide.Thresholds) (decide.Result, error)
+}
+
+// Agent resumes Crush sessions.
+type Agent interface {
+	Session(ctx context.Context, id, cwd string) (agent.SessionMeta, error)
+	Resume(ctx context.Context, sessionID, cwd, prompt, logPath string, timeout time.Duration) agent.RunResult
+}
+
+// Alerter notifies the owner.
+type Alerter interface {
+	Send(ctx context.Context, a notify.Alert)
+}
+
+type Loop struct {
+	Cfg     config.Config
+	Store   *state.Store
+	Slack   slack.API
+	Decider Decider
+	Agent   Agent
+	Alert   Alerter
+	LogDir  string
+	Log     *slog.Logger
+	Now     func() time.Time
+
+	mu       sync.Mutex
+	running  map[string]bool
+	idCache  map[string]slack.Identity
+	errAlert map[string]time.Time
+	wg       sync.WaitGroup
+	sem      chan struct{}
+}
+
+func (l *Loop) init() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running == nil {
+		l.running = map[string]bool{}
+		l.idCache = map[string]slack.Identity{}
+		l.errAlert = map[string]time.Time{}
+		l.sem = make(chan struct{}, l.Cfg.MaxParallel)
+	}
+	if l.Now == nil {
+		l.Now = time.Now
+	}
+}
+
+// Run polls until ctx is cancelled.
+func (l *Loop) Run(ctx context.Context) error {
+	l.init()
+	interval := l.Cfg.PollIntervalDuration()
+	l.Log.Info("fbloop running", "switchboard", l.Cfg.SwitchboardURL, "interval", interval, "dry_run", l.Cfg.DryRun)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		l.Tick(ctx)
+		select {
+		case <-ctx.Done():
+			l.wg.Wait()
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+// Once polls every watch a single time and waits for any runs to finish.
+func (l *Loop) Once(ctx context.Context) {
+	l.init()
+	l.Tick(ctx)
+	l.wg.Wait()
+}
+
+// Tick starts processing for every watch that is not already being handled.
+func (l *Loop) Tick(ctx context.Context) {
+	l.init()
+	s, err := l.Store.Load()
+	if err != nil {
+		l.Log.Error("load state", "err", err)
+		return
+	}
+	for _, w := range s.Watches {
+		if w.Paused {
+			continue
+		}
+		l.mu.Lock()
+		busy := l.running[w.ID]
+		if !busy {
+			l.running[w.ID] = true
+		}
+		l.mu.Unlock()
+		if busy {
+			continue
+		}
+		watch := *w
+		l.wg.Add(1)
+		go func() {
+			defer l.wg.Done()
+			defer func() {
+				l.mu.Lock()
+				delete(l.running, watch.ID)
+				l.mu.Unlock()
+			}()
+			select {
+			case l.sem <- struct{}{}:
+				defer func() { <-l.sem }()
+			case <-ctx.Done():
+				return
+			}
+			if err := l.Process(ctx, &watch); err != nil && !errors.Is(err, state.ErrWatchGone) {
+				l.Log.Error("process watch", "watch", watch.ID, "err", err)
+				l.alertError(ctx, err)
+			}
+		}()
+	}
+}
+
+const errAlertEvery = time.Hour
+
+// alertError tells the owner about a failing poll (for example exhausted
+// OpenAI credits) at most once an hour per distinct error, so problems do not
+// fail silently in the daemon log.
+func (l *Loop) alertError(ctx context.Context, err error) {
+	if l.Cfg.DryRun {
+		return
+	}
+	key := err.Error()
+	if len(key) > 120 {
+		key = key[:120]
+	}
+	now := l.Now()
+	l.mu.Lock()
+	last, seen := l.errAlert[key]
+	if seen && now.Sub(last) < errAlertEvery {
+		l.mu.Unlock()
+		return
+	}
+	l.errAlert[key] = now
+	l.mu.Unlock()
+	msg := err.Error()
+	if r := []rune(msg); len(r) > 200 {
+		msg = string(r[:200]) + "..."
+	}
+	l.Alert.Send(ctx, notify.Alert{Title: "fbloop is failing", Message: msg})
+}
+
+func (l *Loop) identity(ctx context.Context, teamID string) (slack.Identity, error) {
+	l.mu.Lock()
+	id, ok := l.idCache[teamID]
+	l.mu.Unlock()
+	if ok {
+		return id, nil
+	}
+	id, err := l.Slack.Whoami(ctx, teamID)
+	if err != nil {
+		return slack.Identity{}, err
+	}
+	l.mu.Lock()
+	l.idCache[teamID] = id
+	l.mu.Unlock()
+	return id, nil
+}
+
+func (l *Loop) teamFor(w *state.Watch) string {
+	if w.TeamID != "" {
+		return w.TeamID
+	}
+	return l.Cfg.SlackTeamID
+}
+
+// Batch is the classified view of a thread relative to a watch cursor.
+type Batch struct {
+	Parent  slack.Message
+	Earlier []slack.Message
+	New     []slack.Message
+	// Pending are the new messages from other people after the owner's last
+	// manual reply; these are what fbloop acts on.
+	Pending []slack.Message
+	// OwnerTookOver is set when the owner replied manually among the new
+	// messages.
+	OwnerTookOver bool
+	NewestTS      string
+}
+
+// Classify splits thread messages around the watch cursor.
+func Classify(msgs []slack.Message, w *state.Watch, ownerID string) Batch {
+	var b Batch
+	for _, m := range msgs {
+		if m.IsParent || m.TS == w.ThreadTS {
+			b.Parent = m
+			continue
+		}
+		if slack.CompareTS(m.TS, w.LastTS) <= 0 {
+			b.Earlier = append(b.Earlier, m)
+			continue
+		}
+		b.New = append(b.New, m)
+		if b.NewestTS == "" || slack.CompareTS(m.TS, b.NewestTS) > 0 {
+			b.NewestTS = m.TS
+		}
+	}
+	for _, m := range b.New {
+		switch {
+		case m.User == ownerID && w.IsAgentTS(m.TS):
+		case m.User == ownerID:
+			b.OwnerTookOver = true
+			b.Pending = nil
+		default:
+			b.Pending = append(b.Pending, m)
+		}
+	}
+	return b
+}
+
+func role(m slack.Message, w *state.Watch, ownerID string) string {
+	switch {
+	case m.User == ownerID && w.IsAgentTS(m.TS):
+		return "agent"
+	case m.User == ownerID:
+		return "owner"
+	default:
+		return "teammate"
+	}
+}
+
+func toDecision(msgs []slack.Message, w *state.Watch, ownerID string) []decide.Message {
+	out := make([]decide.Message, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, decide.Message{TS: m.TS, Author: m.User, Role: role(m, w, ownerID), Text: m.Text})
+	}
+	return out
+}
+
+const maxEarlier = 20
+
+// Process handles one watch: read, route, act, and advance the cursor.
+func (l *Loop) Process(ctx context.Context, w *state.Watch) error {
+	l.init()
+	log := l.Log.With("watch", w.ID, "worktree", w.Worktree)
+	now := l.Now()
+
+	if exp := l.Cfg.ExpireAfterDuration(); exp > 0 && !w.LastActivity.IsZero() && now.Sub(w.LastActivity) > exp {
+		log.Info("watch expired, removing", "last_activity", w.LastActivity)
+		return l.Store.Update(func(s *state.State) error {
+			s.Remove(w.ID)
+			return nil
+		})
+	}
+
+	team := l.teamFor(w)
+	me, err := l.identity(ctx, team)
+	if err != nil {
+		return fmt.Errorf("slack identity: %w", err)
+	}
+	msgs, err := l.Slack.Thread(ctx, team, w.ChannelID, w.ThreadTS)
+	if err != nil {
+		return fmt.Errorf("read thread: %w", err)
+	}
+	b := Classify(msgs, w, me.UserID)
+	if len(b.New) == 0 {
+		return nil
+	}
+	if len(b.Pending) == 0 {
+		log.Info("no new feedback needing action", "new", len(b.New), "owner_took_over", b.OwnerTookOver)
+		return l.advance(w.ID, b.NewestTS, nil)
+	}
+
+	if !l.Cfg.DryRun {
+		if busy, why := l.sessionBusy(ctx, w); busy {
+			log.Info("session in use, deferring", "reason", why)
+			return nil
+		}
+	}
+
+	earlier := b.Earlier
+	if len(earlier) > maxEarlier {
+		earlier = earlier[len(earlier)-maxEarlier:]
+	}
+	req := decide.Request{
+		Parent:  toDecision([]slack.Message{b.Parent}, w, me.UserID)[0],
+		Earlier: toDecision(earlier, w, me.UserID),
+		New:     toDecision(b.Pending, w, me.UserID),
+		Note:    w.Note,
+	}
+	th := l.Cfg.Thresholds
+	res, err := l.Decider.Decide(ctx, req, decide.Thresholds(th))
+	if err != nil {
+		return fmt.Errorf("route feedback: %w", err)
+	}
+	log.Info("routed", "action", res.Action, "kind", res.Kind, "confidence", res.Confidence,
+		"risk", res.Risk, "clarity", res.Clarity, "urgency", res.UrgencyLabel(), "reason", res.Reason)
+	if l.Cfg.DryRun {
+		return nil
+	}
+
+	domain := ""
+	if t, err := slack.ParsePermalink(w.Permalink); err == nil {
+		domain = t.Domain
+	}
+	first := b.Pending[0]
+	link := slack.Permalink(domain, w.ChannelID, first.TS, w.ThreadTS)
+	resume := fmt.Sprintf("crush --cwd %s --session %s", shellQuote(w.Worktree), w.SessionID)
+
+	switch res.Action {
+	case decide.ActionIgnore:
+		return l.advance(w.ID, b.NewestTS, nil)
+	case decide.ActionOwner:
+		l.Alert.Send(ctx, notify.Alert{
+			Title:    "Feedback needs you",
+			Message:  fmt.Sprintf("%s (%s urgency): %s", res.Reason, res.UrgencyLabel(), snippet(b.Pending)),
+			Link:     link,
+			Resume:   resume,
+			Reminder: true,
+		})
+		return l.advance(w.ID, b.NewestTS, func(w *state.Watch) {
+			w.LastRun = &state.Run{Started: now, Finished: now, Outcome: "sent_to_owner", Summary: res.Reason}
+		})
+	}
+
+	prompt := BuildPrompt(w, b.Pending, me.UserID, res, link)
+	logPath := filepath.Join(l.LogDir, w.ID, now.Format("20060102-150405")+".log")
+	log.Info("resuming crush session", "session", w.SessionID, "log", logPath)
+	run := l.Agent.Resume(ctx, w.SessionID, w.Worktree, prompt, logPath, l.Cfg.RunTimeoutDuration())
+
+	agentTS := l.agentPosts(ctx, team, w, me.UserID, run)
+	var baseline time.Time
+	if meta, err := l.Agent.Session(ctx, w.SessionID, w.Worktree); err == nil {
+		baseline = meta.Modified
+	}
+	outcome, summary := "done", run.Done
+	switch {
+	case run.TimedOut:
+		outcome, summary = "timed_out", "Crush run hit the "+l.Cfg.RunTimeout+" timeout"
+	case run.ExitErr != nil:
+		outcome, summary = "failed", "Crush run failed: "+run.ExitErr.Error()
+	case run.NeedsOwner != "":
+		outcome, summary = "needs_owner", run.NeedsOwner
+	}
+	if summary == "" {
+		summary = "handled " + string(res.Kind)
+	}
+	err = l.advance(w.ID, newestOf(b.Pending), func(w *state.Watch) {
+		w.AddAgentTS(agentTS...)
+		if !baseline.IsZero() {
+			w.SessionBaseline = baseline
+		}
+		w.LastRun = &state.Run{Started: run.Started, Finished: run.Finished, Outcome: outcome, Summary: summary, LogPath: run.LogPath}
+	})
+	log.Info("crush run finished", "outcome", outcome, "summary", summary, "agent_posts", len(agentTS))
+
+	switch outcome {
+	case "done":
+		if l.Cfg.NotifyOnAgentDone {
+			l.Alert.Send(ctx, notify.Alert{Title: "Agent handled feedback", Message: summary, Link: link})
+		}
+	default:
+		l.Alert.Send(ctx, notify.Alert{
+			Title:    "Agent needs you",
+			Message:  summary + ". Log: " + run.LogPath,
+			Link:     link,
+			Resume:   resume,
+			Reminder: true,
+		})
+	}
+	return err
+}
+
+// agentPosts returns the owner-authored messages posted in the thread while
+// the agent run was in progress.
+func (l *Loop) agentPosts(ctx context.Context, team string, w *state.Watch, ownerID string, run agent.RunResult) []string {
+	msgs, err := l.Slack.Thread(ctx, team, w.ChannelID, w.ThreadTS)
+	if err != nil {
+		l.Log.Warn("re-read thread after run", "watch", w.ID, "err", err)
+		return nil
+	}
+	start := run.Started.Add(-2 * time.Second).Unix()
+	end := run.Finished.Add(5 * time.Second).Unix()
+	var out []string
+	for _, m := range msgs {
+		if m.User != ownerID || m.IsParent || m.TS == w.ThreadTS {
+			continue
+		}
+		if sec := slack.TSUnix(m.TS); sec >= start && sec <= end {
+			out = append(out, m.TS)
+		}
+	}
+	return out
+}
+
+// sessionBusy reports whether someone used the Crush session since fbloop
+// last touched it, within the busy window.
+func (l *Loop) sessionBusy(ctx context.Context, w *state.Watch) (bool, string) {
+	meta, err := l.Agent.Session(ctx, w.SessionID, w.Worktree)
+	if err != nil {
+		return false, ""
+	}
+	window := l.Cfg.BusyWindowDuration()
+	if l.Now().Sub(meta.Modified) > window {
+		return false, ""
+	}
+	if !w.SessionBaseline.IsZero() && !meta.Modified.After(w.SessionBaseline.Add(10*time.Second)) {
+		return false, ""
+	}
+	return true, fmt.Sprintf("session modified %s ago", l.Now().Sub(meta.Modified).Round(time.Second))
+}
+
+func (l *Loop) advance(id, ts string, fn func(*state.Watch)) error {
+	now := l.Now()
+	return l.Store.UpdateWatch(id, func(w *state.Watch) {
+		if ts != "" && slack.CompareTS(ts, w.LastTS) > 0 {
+			w.LastTS = ts
+		}
+		w.LastActivity = now
+		if fn != nil {
+			fn(w)
+		}
+	})
+}
+
+func newestOf(msgs []slack.Message) string {
+	var newest string
+	for _, m := range msgs {
+		if newest == "" || slack.CompareTS(m.TS, newest) > 0 {
+			newest = m.TS
+		}
+	}
+	return newest
+}
+
+func snippet(msgs []slack.Message) string {
+	var parts []string
+	for _, m := range msgs {
+		parts = append(parts, strings.TrimSpace(m.Text))
+	}
+	s := strings.Join(parts, " / ")
+	if r := []rune(s); len(r) > 180 {
+		s = string(r[:180]) + "..."
+	}
+	return s
+}
+
+func shellQuote(s string) string {
+	if s != "" && !strings.ContainsAny(s, " '\"\\$`!*?;&|<>()[]{}~#") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// BuildPrompt is the message fbloop sends into the owning Crush session.
+func BuildPrompt(w *state.Watch, pending []slack.Message, ownerID string, res decide.Result, link string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[fbloop] New feedback arrived in the Slack thread for this work.\n\n")
+	fmt.Fprintf(&b, "Thread: %s\nchannel_id: %s\nthread_ts: %s\n", link, w.ChannelID, w.ThreadTS)
+	if w.TeamID != "" {
+		fmt.Fprintf(&b, "team_id: %s\n", w.TeamID)
+	}
+	fmt.Fprintf(&b, "Routing: %s (confidence %.0f%%, urgency %s)\n\n", res.Reason, res.Confidence*100, res.UrgencyLabel())
+	fmt.Fprintf(&b, "New messages:\n")
+	for _, m := range pending {
+		fmt.Fprintf(&b, "- <@%s> (ts %s): %s\n", m.User, m.TS, strings.TrimSpace(m.Text))
+	}
+	fmt.Fprintf(&b, `
+How to handle it:
+- Read the full thread with Switchboard (slack_get_thread) if you need more context. Use this project's skills and your own skills as usual, including the one for recording and posting update videos.
+- A question: answer it as a reply in the thread (slack_send_message with channel_id and thread_ts above). Mention the person who asked.
+- A change request: make the change in this worktree, run the project's checks, commit, and push the current branch only. Never force-push, never push to another branch, never merge. Then post an update in the thread (a new video when the change is visible).
+- Reply only in this thread. Do not DM people or post anywhere else.
+- If the request turns out to be ambiguous, risky, a product or design decision, or you cannot finish it, do not guess and do not reply in the thread. End your response with a line: FBLOOP_NEEDS_OWNER: <one sentence on what you need from %s>
+- When finished, end your response with a line: FBLOOP_DONE: <one-line summary of what you did>
+`, "<@"+ownerID+">")
+	return b.String()
+}
