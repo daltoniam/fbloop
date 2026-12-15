@@ -20,6 +20,30 @@ type Message struct {
 	User     string `json:"user"`
 	Text     string `json:"text"`
 	IsParent bool   `json:"is_parent,omitempty"`
+	BotID    string `json:"bot_id,omitempty"`
+	Subtype  string `json:"subtype,omitempty"`
+}
+
+// IsBot reports whether an app, integration, or workflow posted the message.
+func (m Message) IsBot() bool {
+	return m.BotID != "" || m.Subtype == "bot_message" || m.User == ""
+}
+
+// Match is one search result.
+type Match struct {
+	Message
+	ChannelID string `json:"channel_id"`
+	Channel   string `json:"channel"`
+	Permalink string `json:"permalink"`
+}
+
+// ThreadTS is the parent timestamp of the thread the match belongs to (its
+// own timestamp for a top-level message).
+func (m Match) ThreadTS() string {
+	if t, err := ParsePermalink(m.Permalink); err == nil && t.ThreadTS != "" {
+		return t.ThreadTS
+	}
+	return m.TS
 }
 
 type Identity struct {
@@ -35,6 +59,7 @@ type API interface {
 	Whoami(ctx context.Context, teamID string) (Identity, error)
 	Thread(ctx context.Context, teamID, channelID, threadTS string) ([]Message, error)
 	Remind(ctx context.Context, teamID, text, when string) error
+	Search(ctx context.Context, teamID, query string, count int) ([]Match, error)
 }
 
 // Switchboard implements API on top of a Switchboard MCP endpoint.
@@ -195,6 +220,24 @@ func (s *Switchboard) Thread(ctx context.Context, teamID, channelID, threadTS st
 		return nil, fmt.Errorf("slack_get_thread: %w", err)
 	}
 	return out.Messages, nil
+}
+
+// Search runs a Slack message search (Slack search syntax).
+func (s *Switchboard) Search(ctx context.Context, teamID, query string, count int) ([]Match, error) {
+	text, err := s.Execute(ctx, "slack_search_messages", withTeam(map[string]any{
+		"query": query,
+		"count": count,
+	}, teamID))
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Matches []Match `json:"matches"`
+	}
+	if err := decode(text, &out); err != nil {
+		return nil, fmt.Errorf("slack_search_messages: %w", err)
+	}
+	return out.Matches, nil
 }
 
 // Remind creates a Slackbot reminder for the token's own user. The user is

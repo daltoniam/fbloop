@@ -12,9 +12,13 @@ import (
 // ShadowEntry records what fbloop would have done in shadow mode.
 type ShadowEntry struct {
 	Time     time.Time        `json:"time"`
-	Watch    string           `json:"watch"`
-	Worktree string           `json:"worktree"`
-	Session  string           `json:"session"`
+	Source   string           `json:"source,omitempty"`
+	Watch    string           `json:"watch,omitempty"`
+	Worktree string           `json:"worktree,omitempty"`
+	Session  string           `json:"session,omitempty"`
+	Repo     string           `json:"repo,omitempty"`
+	Channel  string           `json:"channel,omitempty"`
+	ThreadTS string           `json:"thread_ts,omitempty"`
 	Link     string           `json:"link"`
 	Replies  []decide.Message `json:"replies"`
 	Result   decide.Result    `json:"result"`

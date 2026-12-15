@@ -68,6 +68,7 @@ func (c Crush) sessionJSON(ctx context.Context, cwd string, args ...string) (Ses
 }
 
 type RunResult struct {
+	SessionID  string
 	Output     string
 	LogPath    string
 	NeedsOwner string
@@ -86,11 +87,28 @@ const (
 // Resume continues a session with a prompt via `crush run --session`,
 // skipping permission prompts. The full transcript is written to logPath.
 func (c Crush) Resume(ctx context.Context, sessionID, cwd, prompt, logPath string, timeout time.Duration) RunResult {
-	res := RunResult{Started: time.Now(), LogPath: logPath}
+	return c.run(ctx, sessionID, cwd, prompt, logPath, timeout)
+}
+
+// Start runs a prompt in a new Crush session in cwd and reports the new
+// session's ID in RunResult.SessionID.
+func (c Crush) Start(ctx context.Context, cwd, prompt, logPath string, timeout time.Duration) RunResult {
+	res := c.run(ctx, "", cwd, prompt, logPath, timeout)
+	if meta, err := c.LastSession(context.WithoutCancel(ctx), cwd); err == nil && !meta.Modified.Before(res.Started.Add(-time.Minute)) {
+		res.SessionID = meta.ID
+	}
+	return res
+}
+
+func (c Crush) run(ctx context.Context, sessionID, cwd, prompt, logPath string, timeout time.Duration) RunResult {
+	res := RunResult{Started: time.Now(), LogPath: logPath, SessionID: sessionID}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := []string{"run", "--session", sessionID, "--cwd", cwd, "--quiet", "--yolo"}
+	args := []string{"run", "--cwd", cwd, "--quiet", "--yolo"}
+	if sessionID != "" {
+		args = append(args, "--session", sessionID)
+	}
 	if c.Model != "" {
 		args = append(args, "--model", c.Model)
 	}
@@ -104,7 +122,11 @@ func (c Crush) Resume(ctx context.Context, sessionID, cwd, prompt, logPath strin
 		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
 			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil { //nolint:gosec // log path built by fbloop
 				defer f.Close()
-				fmt.Fprintf(f, "# fbloop run %s\n# session %s in %s\n\n## prompt\n%s\n\n## output\n", res.Started.Format(time.RFC3339), sessionID, cwd, prompt)
+				session := sessionID
+				if session == "" {
+					session = "(new)"
+				}
+				fmt.Fprintf(f, "# fbloop run %s\n# session %s in %s\n\n## prompt\n%s\n\n## output\n", res.Started.Format(time.RFC3339), session, cwd, prompt)
 				sink = io.MultiWriter(&buf, f)
 			}
 		}

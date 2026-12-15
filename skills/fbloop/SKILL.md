@@ -34,7 +34,10 @@ updates it (new session or worktree). `fbloop list` shows watches; `fbloop unwat
 ## When you are resumed by fbloop
 
 The prompt starts with `[fbloop]` and lists the new replies, the `channel_id`,
-`thread_ts`, and the routing result. Follow its instructions exactly:
+`thread_ts`, and the routing result. It can be feedback on your update, a Slack
+mention of the owner that fbloop matched to this work, or (in a brand-new session
+in a fresh `fbloop/...` worktree) a new request. Mention and new-work threads are
+already watched; do not run `fbloop watch` for them. Follow its instructions exactly:
 
 - Reply only in that thread, with `slack_send_message` and `thread_ts`.
 - Push only the current branch. Never force-push, never merge.

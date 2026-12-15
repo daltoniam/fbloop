@@ -1,5 +1,6 @@
-// Package loop is the fbloop poller: it reads watched threads, routes new
-// feedback, resumes the owning Crush session, and alerts the owner.
+// Package loop is the fbloop poller: it reads watched threads and new
+// mentions of the owner, routes them, resumes or starts the Crush session for
+// the work, and alerts the owner.
 package loop
 
 import (
@@ -18,17 +19,25 @@ import (
 	"github.com/daltoniam/fbloop/internal/notify"
 	"github.com/daltoniam/fbloop/internal/slack"
 	"github.com/daltoniam/fbloop/internal/state"
+	"github.com/daltoniam/fbloop/internal/worktree"
 )
 
 // Decider routes a batch of feedback.
 type Decider interface {
 	Decide(ctx context.Context, req decide.Request, th decide.Thresholds) (decide.Result, error)
+	DecideMention(ctx context.Context, req decide.MentionRequest, th decide.Thresholds) (decide.Result, error)
 }
 
-// Agent resumes Crush sessions.
+// Agent resumes and starts Crush sessions.
 type Agent interface {
 	Session(ctx context.Context, id, cwd string) (agent.SessionMeta, error)
 	Resume(ctx context.Context, sessionID, cwd, prompt, logPath string, timeout time.Duration) agent.RunResult
+	Start(ctx context.Context, cwd, prompt, logPath string, timeout time.Duration) agent.RunResult
+}
+
+// Worktrees creates worktrees for new work.
+type Worktrees interface {
+	Create(ctx context.Context, repo config.Repo, name string) (worktree.Created, error)
 }
 
 // Alerter notifies the owner.
@@ -43,7 +52,9 @@ type Loop struct {
 	Decider Decider
 	Agent   Agent
 	Alert   Alerter
-	LogDir  string
+	// Worktrees creates worktrees when a mention needs new work.
+	Worktrees Worktrees
+	LogDir    string
 	// ShadowFile is where shadow mode records what it would have done.
 	ShadowFile string
 	Log        *slog.Logger
@@ -51,6 +62,7 @@ type Loop struct {
 
 	mu       sync.Mutex
 	running  map[string]bool
+	sessions map[string]bool
 	idCache  map[string]slack.Identity
 	errAlert map[string]time.Time
 	wg       sync.WaitGroup
@@ -62,6 +74,7 @@ func (l *Loop) init() {
 	defer l.mu.Unlock()
 	if l.running == nil {
 		l.running = map[string]bool{}
+		l.sessions = map[string]bool{}
 		l.idCache = map[string]slack.Identity{}
 		l.errAlert = map[string]time.Time{}
 		l.sem = make(chan struct{}, l.Cfg.MaxParallel)
@@ -104,40 +117,78 @@ func (l *Loop) Tick(ctx context.Context) {
 		l.Log.Error("load state", "err", err)
 		return
 	}
+	if l.Cfg.Mentions.Enabled {
+		l.spawn(ctx, mentionsKey, func() {
+			if err := l.PollMentions(ctx); err != nil {
+				l.Log.Error("poll mentions", "err", err)
+				l.alertError(ctx, err)
+			}
+		}, false)
+	}
 	for _, w := range s.Watches {
 		if w.Paused {
 			continue
 		}
-		l.mu.Lock()
-		busy := l.running[w.ID]
-		if !busy {
-			l.running[w.ID] = true
-		}
-		l.mu.Unlock()
-		if busy {
-			continue
-		}
 		watch := *w
-		l.wg.Add(1)
-		go func() {
-			defer l.wg.Done()
-			defer func() {
-				l.mu.Lock()
-				delete(l.running, watch.ID)
-				l.mu.Unlock()
-			}()
+		l.spawn(ctx, watch.ID, func() {
+			if err := l.Process(ctx, &watch); err != nil && !errors.Is(err, state.ErrWatchGone) {
+				l.Log.Error("process watch", "watch", watch.ID, "err", err)
+				l.alertError(ctx, err)
+			}
+		}, true)
+	}
+}
+
+const mentionsKey = "mentions"
+
+// spawn runs fn in the background unless work under the same key is still
+// running. With limit set, fn waits for one of the max_parallel slots.
+func (l *Loop) spawn(ctx context.Context, key string, fn func(), limit bool) {
+	l.mu.Lock()
+	busy := l.running[key]
+	if !busy {
+		l.running[key] = true
+	}
+	l.mu.Unlock()
+	if busy {
+		return
+	}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		defer func() {
+			l.mu.Lock()
+			delete(l.running, key)
+			l.mu.Unlock()
+		}()
+		if limit {
 			select {
 			case l.sem <- struct{}{}:
 				defer func() { <-l.sem }()
 			case <-ctx.Done():
 				return
 			}
-			if err := l.Process(ctx, &watch); err != nil && !errors.Is(err, state.ErrWatchGone) {
-				l.Log.Error("process watch", "watch", watch.ID, "err", err)
-				l.alertError(ctx, err)
-			}
-		}()
+		}
+		fn()
+	}()
+}
+
+// claimSession marks a Crush session as in use by fbloop so two watches or
+// mentions never run it at the same time.
+func (l *Loop) claimSession(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sessions[id] {
+		return false
 	}
+	l.sessions[id] = true
+	return true
+}
+
+func (l *Loop) releaseSession(id string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.sessions, id)
 }
 
 const errAlertEvery = time.Hour
@@ -290,6 +341,12 @@ func (l *Loop) Process(ctx context.Context, w *state.Watch) error {
 		return l.advance(w.ID, b.NewestTS, nil)
 	}
 
+	if !l.claimSession(w.SessionID) {
+		log.Info("session already running for other feedback, deferring")
+		return nil
+	}
+	defer l.releaseSession(w.SessionID)
+
 	if !l.Cfg.DryRun {
 		if busy, why := l.sessionBusy(ctx, w); busy {
 			log.Info("session in use, deferring", "reason", why)
@@ -369,62 +426,87 @@ func (l *Loop) Process(ctx context.Context, w *state.Watch) error {
 	log.Info("resuming crush session", "session", w.SessionID, "log", logPath)
 	run := l.Agent.Resume(ctx, w.SessionID, w.Worktree, prompt, logPath, l.Cfg.RunTimeoutDuration())
 
-	agentTS := l.agentPosts(ctx, team, w, me.UserID, run)
+	agentTS := l.agentPosts(ctx, team, w.ChannelID, w.ThreadTS, me.UserID, run)
 	var baseline time.Time
 	if meta, err := l.Agent.Session(ctx, w.SessionID, w.Worktree); err == nil {
 		baseline = meta.Modified
 	}
-	outcome, summary := "done", run.Done
+	outcome, summary := runOutcome(run, l.Cfg.RunTimeout, "handled "+string(res.Kind))
+	err = l.advance(w.ID, newestOf(b.Pending), func(w *state.Watch) {
+		w.AddAgentTS(agentTS...)
+		w.LastRun = &state.Run{Started: run.Started, Finished: run.Finished, Outcome: outcome, Summary: summary, LogPath: run.LogPath}
+	})
+	l.refreshBaseline(w.SessionID, baseline)
+	log.Info("crush run finished", "outcome", outcome, "summary", summary, "agent_posts", len(agentTS))
+	l.runAlert(ctx, outcome, summary, run.LogPath, link, resume)
+	return err
+}
+
+func runOutcome(run agent.RunResult, timeout, fallback string) (outcome, summary string) {
+	outcome, summary = "done", run.Done
 	switch {
 	case run.TimedOut:
-		outcome, summary = "timed_out", "Crush run hit the "+l.Cfg.RunTimeout+" timeout"
+		outcome, summary = "timed_out", "Crush run hit the "+timeout+" timeout"
 	case run.ExitErr != nil:
 		outcome, summary = "failed", "Crush run failed: "+run.ExitErr.Error()
 	case run.NeedsOwner != "":
 		outcome, summary = "needs_owner", run.NeedsOwner
 	}
 	if summary == "" {
-		summary = "handled " + string(res.Kind)
+		summary = fallback
 	}
-	err = l.advance(w.ID, newestOf(b.Pending), func(w *state.Watch) {
-		w.AddAgentTS(agentTS...)
-		if !baseline.IsZero() {
-			w.SessionBaseline = baseline
-		}
-		w.LastRun = &state.Run{Started: run.Started, Finished: run.Finished, Outcome: outcome, Summary: summary, LogPath: run.LogPath}
-	})
-	log.Info("crush run finished", "outcome", outcome, "summary", summary, "agent_posts", len(agentTS))
+	return outcome, summary
+}
 
-	switch outcome {
-	case "done":
+func (l *Loop) runAlert(ctx context.Context, outcome, summary, logPath, link, resume string) {
+	if outcome == "done" {
 		if l.Cfg.NotifyOnAgentDone {
 			l.Alert.Send(ctx, notify.Alert{Title: "Agent handled feedback", Message: summary, Link: link})
 		}
-	default:
-		l.Alert.Send(ctx, notify.Alert{
-			Title:    "Agent needs you",
-			Message:  summary + ". Log: " + run.LogPath,
-			Link:     link,
-			Resume:   resume,
-			Reminder: true,
-		})
+		return
 	}
-	return err
+	l.Alert.Send(ctx, notify.Alert{
+		Title:    "Agent needs you",
+		Message:  summary + ". Log: " + logPath,
+		Link:     link,
+		Resume:   resume,
+		Reminder: true,
+	})
+}
+
+// refreshBaseline records the session's modified time after an fbloop run
+// on every watch that shares the session, so the run itself does not look
+// like a human using it.
+func (l *Loop) refreshBaseline(sessionID string, baseline time.Time) {
+	if baseline.IsZero() {
+		return
+	}
+	err := l.Store.Update(func(s *state.State) error {
+		for _, w := range s.Watches {
+			if w.SessionID == sessionID {
+				w.SessionBaseline = baseline
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		l.Log.Warn("refresh session baseline", "session", sessionID, "err", err)
+	}
 }
 
 // agentPosts returns the owner-authored messages posted in the thread while
 // the agent run was in progress.
-func (l *Loop) agentPosts(ctx context.Context, team string, w *state.Watch, ownerID string, run agent.RunResult) []string {
-	msgs, err := l.Slack.Thread(ctx, team, w.ChannelID, w.ThreadTS)
+func (l *Loop) agentPosts(ctx context.Context, team, channelID, threadTS, ownerID string, run agent.RunResult) []string {
+	msgs, err := l.Slack.Thread(ctx, team, channelID, threadTS)
 	if err != nil {
-		l.Log.Warn("re-read thread after run", "watch", w.ID, "err", err)
+		l.Log.Warn("re-read thread after run", "channel", channelID, "thread", threadTS, "err", err)
 		return nil
 	}
 	start := run.Started.Add(-2 * time.Second).Unix()
 	end := run.Finished.Add(5 * time.Second).Unix()
 	var out []string
 	for _, m := range msgs {
-		if m.User != ownerID || m.IsParent || m.TS == w.ThreadTS {
+		if m.User != ownerID || m.IsParent || m.TS == threadTS {
 			continue
 		}
 		if sec := slack.TSUnix(m.TS); sec >= start && sec <= end {
@@ -497,16 +579,25 @@ func shellQuote(s string) string {
 func BuildPrompt(w *state.Watch, pending []slack.Message, ownerID string, res decide.Result, link string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[fbloop] New feedback arrived in the Slack thread for this work.\n\n")
-	fmt.Fprintf(&b, "Thread: %s\nchannel_id: %s\nthread_ts: %s\n", link, w.ChannelID, w.ThreadTS)
-	if w.TeamID != "" {
-		fmt.Fprintf(&b, "team_id: %s\n", w.TeamID)
+	writeThread(&b, link, w.ChannelID, w.ThreadTS, w.TeamID, res, pending)
+	writeRules(&b, ownerID)
+	return b.String()
+}
+
+func writeThread(b *strings.Builder, link, channelID, threadTS, teamID string, res decide.Result, pending []slack.Message) {
+	fmt.Fprintf(b, "Thread: %s\nchannel_id: %s\nthread_ts: %s\n", link, channelID, threadTS)
+	if teamID != "" {
+		fmt.Fprintf(b, "team_id: %s\n", teamID)
 	}
-	fmt.Fprintf(&b, "Routing: %s (confidence %.0f%%, urgency %s)\n\n", res.Reason, res.Confidence*100, res.UrgencyLabel())
-	fmt.Fprintf(&b, "New messages:\n")
+	fmt.Fprintf(b, "Routing: %s (confidence %.0f%%, urgency %s)\n\n", res.Reason, res.Confidence*100, res.UrgencyLabel())
+	fmt.Fprintf(b, "New messages:\n")
 	for _, m := range pending {
-		fmt.Fprintf(&b, "- <@%s> (ts %s): %s\n", m.User, m.TS, strings.TrimSpace(m.Text))
+		fmt.Fprintf(b, "- <@%s> (ts %s): %s\n", m.User, m.TS, strings.TrimSpace(m.Text))
 	}
-	fmt.Fprintf(&b, `
+}
+
+func writeRules(b *strings.Builder, ownerID string) {
+	fmt.Fprintf(b, `
 How to handle it:
 - Read the full thread with Switchboard (slack_get_thread) if you need more context. Use this project's skills and your own skills as usual, including the one for recording and posting update videos.
 - A question: answer it as a reply in the thread (slack_send_message with channel_id and thread_ts above). Mention the person who asked.
@@ -515,5 +606,4 @@ How to handle it:
 - If the request turns out to be ambiguous, risky, a product or design decision, or you cannot finish it, do not guess and do not reply in the thread. End your response with a line: FBLOOP_NEEDS_OWNER: <one sentence on what you need from %s>
 - When finished, end your response with a line: FBLOOP_DONE: <one-line summary of what you did>
 `, "<@"+ownerID+">")
-	return b.String()
 }

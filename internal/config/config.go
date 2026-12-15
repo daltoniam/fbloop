@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -30,6 +31,13 @@ type Config struct {
 	ExpireAfter  string `json:"expire_after"`
 
 	Thresholds Thresholds `json:"thresholds"`
+
+	// Mentions turns fbloop into a hub for every Slack message that tags the
+	// owner, not only registered update threads.
+	Mentions Mentions `json:"mentions"`
+	// Repos are where new work can start when a mention matches no existing
+	// session.
+	Repos []Repo `json:"repos,omitempty"`
 
 	NotifyMac         bool   `json:"notify_mac"`
 	NotifySlack       bool   `json:"notify_slack_reminder"`
@@ -57,6 +65,35 @@ type Thresholds struct {
 	MinClarity float64 `json:"min_clarity"`
 	// IgnoreConfidence is the minimum confidence to silently skip a message.
 	IgnoreConfidence float64 `json:"ignore_confidence"`
+	// TargetConfidence is the minimum confidence on which session (or repo,
+	// for new work) a mention belongs to.
+	TargetConfidence float64 `json:"target_confidence"`
+}
+
+// Mentions configures the hub that picks up every message tagging the owner.
+type Mentions struct {
+	Enabled bool `json:"enabled"`
+	// IncludeDMs also routes direct messages to the owner.
+	IncludeDMs bool `json:"include_dms,omitempty"`
+	// IgnoreChannels and IgnoreUsers are Slack IDs whose mentions are never
+	// routed (for example alert channels or bots that post as users).
+	IgnoreChannels []string `json:"ignore_channels,omitempty"`
+	IgnoreUsers    []string `json:"ignore_users,omitempty"`
+	// Lookback is how far back to pick up mentions the first time the hub
+	// runs. Zero means only mentions from then on.
+	Lookback string `json:"lookback"`
+}
+
+// Repo is a repository where fbloop may create a worktree for new work.
+type Repo struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Description string `json:"description,omitempty"`
+	// Base is the branch new work starts from (default: origin's HEAD).
+	Base string `json:"base,omitempty"`
+	// WorktreeDir holds new worktrees (default: <path>-worktrees next to
+	// the repo).
+	WorktreeDir string `json:"worktree_dir,omitempty"`
 }
 
 func Default() Config {
@@ -75,6 +112,11 @@ func Default() Config {
 			MaxRisk:          0.35,
 			MinClarity:       0.6,
 			IgnoreConfidence: 0.6,
+			TargetConfidence: 0.7,
+		},
+		Mentions: Mentions{
+			Enabled:  true,
+			Lookback: "0s",
 		},
 		NotifyMac:         true,
 		NotifySlack:       true,
@@ -155,10 +197,11 @@ func applyEnv(cfg *Config) {
 
 func (c Config) Validate() error {
 	for name, v := range map[string]string{
-		"run_timeout":   c.RunTimeout,
-		"poll_interval": c.PollInterval,
-		"busy_window":   c.BusyWindow,
-		"expire_after":  c.ExpireAfter,
+		"run_timeout":       c.RunTimeout,
+		"poll_interval":     c.PollInterval,
+		"busy_window":       c.BusyWindow,
+		"expire_after":      c.ExpireAfter,
+		"mentions.lookback": c.Mentions.Lookback,
 	} {
 		if _, err := time.ParseDuration(v); err != nil {
 			return fmt.Errorf("config %s: %w", name, err)
@@ -166,6 +209,16 @@ func (c Config) Validate() error {
 	}
 	if c.MaxParallel < 1 {
 		return errors.New("config max_parallel must be at least 1")
+	}
+	names := map[string]bool{}
+	for i, r := range c.Repos {
+		if r.Name == "" || r.Path == "" {
+			return fmt.Errorf("config repos[%d]: name and path are required", i)
+		}
+		if names[r.Name] {
+			return fmt.Errorf("config repos: duplicate name %q", r.Name)
+		}
+		names[r.Name] = true
 	}
 	return nil
 }
@@ -179,6 +232,27 @@ func (c Config) RunTimeoutDuration() time.Duration   { return mustDuration(c.Run
 func (c Config) PollIntervalDuration() time.Duration { return mustDuration(c.PollInterval) }
 func (c Config) BusyWindowDuration() time.Duration   { return mustDuration(c.BusyWindow) }
 func (c Config) ExpireAfterDuration() time.Duration  { return mustDuration(c.ExpireAfter) }
+func (c Config) LookbackDuration() time.Duration     { return mustDuration(c.Mentions.Lookback) }
+
+// Repo returns the configured repo with the given name.
+func (c Config) Repo(name string) (Repo, bool) {
+	for _, r := range c.Repos {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return Repo{}, false
+}
+
+// ExpandHome replaces a leading ~ with the user's home directory.
+func ExpandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, strings.TrimPrefix(p, "~"))
+		}
+	}
+	return p
+}
 
 // WriteDefault writes a starter config file if none exists.
 func WriteDefault() (string, bool, error) {

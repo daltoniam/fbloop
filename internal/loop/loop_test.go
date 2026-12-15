@@ -19,6 +19,7 @@ import (
 	"github.com/daltoniam/fbloop/internal/notify"
 	"github.com/daltoniam/fbloop/internal/slack"
 	"github.com/daltoniam/fbloop/internal/state"
+	"github.com/daltoniam/fbloop/internal/worktree"
 )
 
 const owner = "UOWNER"
@@ -26,6 +27,7 @@ const owner = "UOWNER"
 type fakeSlack struct {
 	mu      sync.Mutex
 	msgs    []slack.Message
+	others  map[string][]slack.Message
 	reminds []string
 }
 
@@ -33,10 +35,52 @@ func (f *fakeSlack) Whoami(context.Context, string) (slack.Identity, error) {
 	return slack.Identity{UserID: owner}, nil
 }
 
-func (f *fakeSlack) Thread(context.Context, string, string, string) ([]slack.Message, error) {
+func (f *fakeSlack) Thread(_ context.Context, _, channel, thread string) ([]slack.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if msgs, ok := f.others[channel+":"+thread]; ok {
+		return append([]slack.Message(nil), msgs...), nil
+	}
 	return append([]slack.Message(nil), f.msgs...), nil
+}
+
+// Search returns every message that mentions the owner, like Slack search.
+func (f *fakeSlack) Search(_ context.Context, _, _ string, _ int) ([]slack.Match, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []slack.Match
+	add := func(channel, thread string, msgs []slack.Message) {
+		for _, m := range msgs {
+			if strings.Contains(m.Text, "<@"+owner+">") {
+				out = append(out, slack.Match{Message: m, ChannelID: channel, Channel: "general", Permalink: slack.Permalink("acme.slack.com", channel, m.TS, thread)})
+			}
+		}
+	}
+	if len(f.msgs) > 0 {
+		add("C1", f.msgs[0].TS, f.msgs)
+	}
+	for k, msgs := range f.others {
+		channel, thread, _ := strings.Cut(k, ":")
+		add(channel, thread, msgs)
+	}
+	return out, nil
+}
+
+// postTo posts in another channel; an empty thread starts a new one.
+func (f *fakeSlack) postTo(channel, thread, user, text string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.others == nil {
+		f.others = map[string][]slack.Message{}
+	}
+	ts := fmt.Sprintf("%d.%06d", time.Now().Unix(), 500000+len(f.others)*1000+len(f.others[channel+":"+thread]))
+	m := slack.Message{TS: ts, User: user, Text: text}
+	if thread == "" {
+		thread = ts
+		m.IsParent = true
+	}
+	f.others[channel+":"+thread] = append(f.others[channel+":"+thread], m)
+	return ts
 }
 
 func (f *fakeSlack) Remind(_ context.Context, _, text, _ string) error {
@@ -53,8 +97,10 @@ func (f *fakeSlack) post(user, text string) string {
 }
 
 type fakeDecider struct {
-	res   decide.Result
-	calls []decide.Request
+	res      decide.Result
+	calls    []decide.Request
+	mres     decide.Result
+	mentions []decide.MentionRequest
 }
 
 func (f *fakeDecider) Decide(_ context.Context, req decide.Request, _ decide.Thresholds) (decide.Result, error) {
@@ -62,9 +108,15 @@ func (f *fakeDecider) Decide(_ context.Context, req decide.Request, _ decide.Thr
 	return f.res, nil
 }
 
+func (f *fakeDecider) DecideMention(_ context.Context, req decide.MentionRequest, _ decide.Thresholds) (decide.Result, error) {
+	f.mentions = append(f.mentions, req)
+	return f.mres, nil
+}
+
 type fakeAgent struct {
 	modified time.Time
 	prompts  []string
+	starts   []string
 	run      func() agent.RunResult
 }
 
@@ -79,6 +131,22 @@ func (f *fakeAgent) Resume(_ context.Context, _, _, prompt, logPath string, _ ti
 	return r
 }
 
+func (f *fakeAgent) Start(_ context.Context, cwd, prompt, logPath string, _ time.Duration) agent.RunResult {
+	f.starts = append(f.starts, cwd)
+	f.prompts = append(f.prompts, prompt)
+	r := f.run()
+	r.LogPath = logPath
+	r.SessionID = "sess-new"
+	return r
+}
+
+type fakeWorktrees struct{ created []string }
+
+func (f *fakeWorktrees) Create(_ context.Context, repo config.Repo, name string) (worktree.Created, error) {
+	f.created = append(f.created, name)
+	return worktree.Created{Dir: "/tmp/" + repo.Name + "-worktrees/new", Branch: "fbloop/new", Base: "main"}, nil
+}
+
 type fakeAlert struct{ alerts []notify.Alert }
 
 func (f *fakeAlert) Send(_ context.Context, a notify.Alert) { f.alerts = append(f.alerts, a) }
@@ -89,6 +157,7 @@ type harness struct {
 	dec   *fakeDecider
 	ag    *fakeAgent
 	alert *fakeAlert
+	wt    *fakeWorktrees
 	store *state.Store
 	watch string
 }
@@ -101,6 +170,7 @@ func newHarness(t *testing.T) *harness {
 		dec:   &fakeDecider{},
 		ag:    &fakeAgent{modified: time.Now().Add(-time.Hour)},
 		alert: &fakeAlert{},
+		wt:    &fakeWorktrees{},
 		store: state.NewStore(dir),
 	}
 	h.ag.run = func() agent.RunResult {
@@ -112,14 +182,15 @@ func newHarness(t *testing.T) *harness {
 	h.slack.msgs[0].IsParent = true
 	cfg := config.Default()
 	h.loop = &Loop{
-		Cfg:     cfg,
-		Store:   h.store,
-		Slack:   h.slack,
-		Decider: h.dec,
-		Agent:   h.ag,
-		Alert:   h.alert,
-		LogDir:  dir,
-		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Cfg:       cfg,
+		Store:     h.store,
+		Slack:     h.slack,
+		Decider:   h.dec,
+		Agent:     h.ag,
+		Alert:     h.alert,
+		Worktrees: h.wt,
+		LogDir:    dir,
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	h.watch = "w1"
 	err := h.store.Update(func(s *state.State) error {
@@ -297,6 +368,10 @@ func TestParseMarkers(t *testing.T) {
 type errDecider struct{}
 
 func (errDecider) Decide(context.Context, decide.Request, decide.Thresholds) (decide.Result, error) {
+	return decide.Result{}, fmt.Errorf("decisions API 429: credit_balance_exhausted")
+}
+
+func (errDecider) DecideMention(context.Context, decide.MentionRequest, decide.Thresholds) (decide.Result, error) {
 	return decide.Result{}, fmt.Errorf("decisions API 429: credit_balance_exhausted")
 }
 

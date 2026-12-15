@@ -16,15 +16,20 @@ import (
 )
 
 type Watch struct {
-	ID        string    `json:"id"`
-	Permalink string    `json:"permalink"`
-	ChannelID string    `json:"channel_id"`
-	ThreadTS  string    `json:"thread_ts"`
-	TeamID    string    `json:"team_id,omitempty"`
-	Worktree  string    `json:"worktree"`
-	SessionID string    `json:"session_id"`
-	Note      string    `json:"note,omitempty"`
-	Created   time.Time `json:"created"`
+	ID        string `json:"id"`
+	Permalink string `json:"permalink"`
+	ChannelID string `json:"channel_id"`
+	ThreadTS  string `json:"thread_ts"`
+	TeamID    string `json:"team_id,omitempty"`
+	Worktree  string `json:"worktree"`
+	SessionID string `json:"session_id"`
+	Note      string `json:"note,omitempty"`
+	// Topic is a snippet of the thread's parent message, used to describe
+	// this work when routing mentions.
+	Topic   string    `json:"topic,omitempty"`
+	Repo    string    `json:"repo,omitempty"`
+	Branch  string    `json:"branch,omitempty"`
+	Created time.Time `json:"created"`
 
 	// LastTS is the newest thread message timestamp already handled.
 	LastTS string `json:"last_ts"`
@@ -70,7 +75,39 @@ func (w *Watch) AddAgentTS(ts ...string) {
 }
 
 type State struct {
-	Watches []*Watch `json:"watches"`
+	Watches  []*Watch `json:"watches"`
+	Mentions Mentions `json:"mentions"`
+}
+
+// Mentions tracks which Slack mentions of the owner have been handled.
+type Mentions struct {
+	// Since is the Slack timestamp before which mentions are never routed.
+	Since string `json:"since,omitempty"`
+	// Seen lists handled mention keys (channel:ts), keeping the most recent
+	// 1000.
+	Seen []string `json:"seen,omitempty"`
+}
+
+func MentionKey(channelID, ts string) string { return channelID + ":" + ts }
+
+func (m *Mentions) IsSeen(key string) bool {
+	for _, k := range m.Seen {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Mentions) MarkSeen(keys ...string) {
+	for _, k := range keys {
+		if !m.IsSeen(k) {
+			m.Seen = append(m.Seen, k)
+		}
+	}
+	if n := len(m.Seen); n > 1000 {
+		m.Seen = m.Seen[n-1000:]
+	}
 }
 
 func (s *State) Find(id string) *Watch {

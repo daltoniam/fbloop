@@ -25,16 +25,17 @@ import (
 	"github.com/daltoniam/fbloop/internal/notify"
 	"github.com/daltoniam/fbloop/internal/slack"
 	"github.com/daltoniam/fbloop/internal/state"
+	"github.com/daltoniam/fbloop/internal/worktree"
 )
 
-const usage = `fbloop: route Slack feedback on your updates back into the Crush session that did the work.
+const usage = `fbloop: route Slack feedback and mentions to the Crush session for the work, or start new work.
 
 Usage:
   fbloop watch <permalink> [--session ID] [--cwd DIR] [--team T] [--note TEXT] [--from-start]
   fbloop unwatch <id|permalink>
   fbloop pause <id> | resume <id>
   fbloop list
-  fbloop once [--dry-run|--shadow]  poll every watch once and exit
+  fbloop once [--dry-run|--shadow]  poll every watch and new mentions once and exit
   fbloop run  [--dry-run|--shadow]  poll forever (what launchd runs)
   fbloop test-notify           send a test macOS notification and Slack reminder
   fbloop eval <thread.json>    replay a transcribed thread through the router
@@ -192,6 +193,15 @@ func cmdWatch(ctx context.Context, args []string) error {
 		return errors.New("thread has no messages; check the permalink and that Switchboard's Slack token can read the channel")
 	}
 	lastTS := thread.ThreadTS
+	var topic string
+	for _, m := range msgs {
+		if m.IsParent || m.TS == thread.ThreadTS {
+			topic = strings.Join(strings.Fields(m.Text), " ")
+			if r := []rune(topic); len(r) > 300 {
+				topic = string(r[:300]) + "..."
+			}
+		}
+	}
 	if !*fromStart {
 		for _, m := range msgs {
 			if slack.CompareTS(m.TS, lastTS) > 0 {
@@ -227,6 +237,8 @@ func cmdWatch(ctx context.Context, args []string) error {
 		w.Worktree = dir
 		w.SessionID = meta.ID
 		w.Note = *note
+		w.Topic = topic
+		w.Branch = worktree.Branch(ctx, dir)
 		w.LastTS = lastTS
 		w.SessionBaseline = meta.Modified
 		w.LastActivity = now
@@ -379,6 +391,7 @@ func cmdPoll(ctx context.Context, args []string, once bool) error {
 		Decider:    decide.New(e.cfg.OpenAIBaseURL, e.cfg.OpenAIAPIKey, e.cfg.DecisionsModel),
 		Agent:      e.crush,
 		Alert:      e.notifier(),
+		Worktrees:  worktree.Git{},
 		LogDir:     filepath.Join(e.dir, "logs"),
 		ShadowFile: loop.ShadowPath(e.dir),
 		Log:        e.log,

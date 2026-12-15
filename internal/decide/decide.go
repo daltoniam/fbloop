@@ -21,6 +21,8 @@ const (
 	ActionAgent  Action = "agent"
 	ActionOwner  Action = "owner"
 	ActionIgnore Action = "ignore"
+	// ActionNew starts new work in a fresh worktree (mentions only).
+	ActionNew Action = "new"
 )
 
 // Kind is what the feedback asks for.
@@ -53,6 +55,7 @@ type Thresholds struct {
 	MaxRisk          float64
 	MinClarity       float64
 	IgnoreConfidence float64
+	TargetConfidence float64
 }
 
 type Result struct {
@@ -63,6 +66,11 @@ type Result struct {
 	Clarity    float64 `json:"clarity"`
 	Urgency    float64 `json:"urgency"`
 	Reason     string  `json:"reason"`
+	// Target is the session a mention belongs to (ActionAgent on a mention).
+	Target           string  `json:"target,omitempty"`
+	TargetConfidence float64 `json:"target_confidence,omitempty"`
+	// Repo is where new work starts (ActionNew).
+	Repo string `json:"repo,omitempty"`
 }
 
 // UrgencyLabel maps the 0..2 urgency score to a word.
@@ -168,39 +176,47 @@ func (c *Client) Body(req Request) map[string]any {
 }
 
 func (c *Client) Decide(ctx context.Context, req Request, th Thresholds) (Result, error) {
-	if c.APIKey == "" {
-		return Result{}, errors.New("no OpenAI API key: set OPENAI_API_KEY or openai_api_key in the fbloop config")
-	}
-	payload, err := json.Marshal(c.Body(req))
+	answers, err := c.post(ctx, c.Body(req))
 	if err != nil {
 		return Result{}, err
+	}
+	return Route(answers, th), nil
+}
+
+func (c *Client) post(ctx context.Context, reqBody map[string]any) ([]answer, error) {
+	if c.APIKey == "" {
+		return nil, errors.New("no OpenAI API key: set OPENAI_API_KEY or openai_api_key in the fbloop config")
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/decisions", bytes.NewReader(payload))
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(httpReq)
 	if err != nil {
-		return Result{}, fmt.Errorf("decisions request: %w", err)
+		return nil, fmt.Errorf("decisions request: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Result{}, fmt.Errorf("decisions API %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("decisions API %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if os.Getenv("FBLOOP_DEBUG") == "1" {
 		fmt.Fprintf(os.Stderr, "decisions response: %s\n", body)
 	}
 	var out response
 	if err := json.Unmarshal(body, &out); err != nil {
-		return Result{}, fmt.Errorf("decode decisions response: %w", err)
+		return nil, fmt.Errorf("decode decisions response: %w", err)
 	}
-	return Route(out.Answers, th), nil
+	return out.Answers, nil
 }
 
 // Route turns raw answers into an action. Any refusal or missing answer
