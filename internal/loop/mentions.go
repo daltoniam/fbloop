@@ -12,6 +12,7 @@ import (
 
 	"github.com/daltoniam/fbloop/internal/agent"
 	"github.com/daltoniam/fbloop/internal/decide"
+	"github.com/daltoniam/fbloop/internal/discovery"
 	"github.com/daltoniam/fbloop/internal/notify"
 	"github.com/daltoniam/fbloop/internal/slack"
 	"github.com/daltoniam/fbloop/internal/state"
@@ -49,15 +50,17 @@ func (l *Loop) PollMentions(ctx context.Context) error {
 	since := s.Mentions.Since
 	if since == "" {
 		since = fmt.Sprintf("%d.000000", l.Now().Add(-l.Cfg.LookbackDuration()).Unix())
-		err := l.Store.Update(func(s *state.State) error {
-			if s.Mentions.Since == "" {
-				s.Mentions.Since = since
+		if !l.Cfg.DryRun {
+			err := l.Store.Update(func(s *state.State) error {
+				if s.Mentions.Since == "" {
+					s.Mentions.Since = since
+				}
+				since = s.Mentions.Since
+				return nil
+			})
+			if err != nil {
+				return err
 			}
-			since = s.Mentions.Since
-			return nil
-		})
-		if err != nil {
-			return err
 		}
 	}
 
@@ -132,6 +135,9 @@ func (l *Loop) skipMention(m slack.Match, ownerID string) bool {
 }
 
 func (l *Loop) markMentions(keys ...string) error {
+	if l.Cfg.DryRun {
+		return nil
+	}
 	return l.Store.Update(func(s *state.State) error {
 		s.Mentions.MarkSeen(keys...)
 		return nil
@@ -281,12 +287,6 @@ func (l *Loop) handleMention(ctx context.Context, team string, me slack.Identity
 	if err != nil {
 		return fmt.Errorf("route mention: %w", err)
 	}
-	log.Info("routed mention", "action", res.Action, "kind", res.Kind, "confidence", res.Confidence,
-		"target", res.Target, "repo", res.Repo, "target_confidence", res.TargetConfidence,
-		"risk", res.Risk, "clarity", res.Clarity, "urgency", res.UrgencyLabel(), "reason", res.Reason)
-	if l.Cfg.DryRun {
-		return nil
-	}
 
 	domain := g.domain
 	if domain == "" {
@@ -300,21 +300,54 @@ func (l *Loop) handleMention(ctx context.Context, team string, me slack.Identity
 		res.Action = decide.ActionOwner
 		res.Reason = "the router picked a session fbloop does not know"
 	}
+	var found *discovery.Result
+	var reply string
+	if target == nil && res.Kind == decide.KindAnswer && res.UnmatchedAnswer && l.Finder != nil && len(l.Cfg.DiscoveryRepos) > 0 {
+		var contextText, questions []string
+		contextText = append(contextText, req.Parent.Text)
+		for _, m := range req.Earlier {
+			contextText = append(contextText, m.Text)
+		}
+		for _, m := range req.New {
+			questions = append(questions, m.Text)
+		}
+		query := discovery.Query{Context: strings.Join(contextText, "\n"), Question: strings.Join(questions, "\n")}
+		evidence := l.Finder.Find(ctx, query)
+		found = &evidence
+		res.Action, res.Repo = decide.ActionOwner, ""
+		res.Reason = discoveryHandoff(evidence)
+		if len(req.New) == 1 && l.Replier != nil {
+			reply = discoveryReply(query, evidence)
+			if reply != "" {
+				res.Action = decide.ActionLinks
+				res.Reason = "found verified metadata for a link request"
+			}
+		}
+		log.Info("mention discovery", "evidence", evidence)
+	}
 	repo, repoOK := l.Cfg.Repo(res.Repo)
 	if res.Action == decide.ActionNew && (!repoOK || l.Worktrees == nil) {
 		res.Action = decide.ActionOwner
 		res.Reason = "new work in an unknown repo " + res.Repo
 	}
 
+	log.Info("routed mention", "action", res.Action, "kind", res.Kind, "confidence", res.Confidence,
+		"target", res.Target, "repo", res.Repo, "target_confidence", res.TargetConfidence,
+		"risk", res.Risk, "clarity", res.Clarity, "urgency", res.UrgencyLabel(), "reason", res.Reason)
+	if l.Cfg.DryRun {
+		return nil
+	}
 	if l.Cfg.Shadow {
 		entry := ShadowEntry{
-			Time:     now,
-			Source:   "mention",
-			Channel:  g.channelID,
-			ThreadTS: g.threadTS,
-			Link:     link,
-			Replies:  req.New,
-			Result:   res,
+			Time:      now,
+			Source:    "mention",
+			Channel:   g.channelID,
+			ThreadTS:  g.threadTS,
+			Link:      link,
+			Replies:   req.New,
+			Result:    res,
+			Discovery: found,
+			Reply:     reply,
 		}
 		switch res.Action {
 		case decide.ActionAgent:
@@ -341,6 +374,11 @@ func (l *Loop) handleMention(ctx context.Context, team string, me slack.Identity
 			Link:     link,
 			Reminder: true,
 		})
+		return l.markMentions(g.keys...)
+	case decide.ActionLinks:
+		if err := l.Replier.Reply(ctx, team, g.channelID, g.threadTS, reply); err != nil {
+			return fmt.Errorf("reply with discovery links: %w", err)
+		}
 		return l.markMentions(g.keys...)
 	case decide.ActionAgent:
 		return l.mentionToSession(ctx, team, me, g, target, pending, parent, res, link)

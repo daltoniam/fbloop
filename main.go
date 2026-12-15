@@ -21,6 +21,7 @@ import (
 	"github.com/daltoniam/fbloop/internal/agent"
 	"github.com/daltoniam/fbloop/internal/config"
 	"github.com/daltoniam/fbloop/internal/decide"
+	"github.com/daltoniam/fbloop/internal/discovery"
 	"github.com/daltoniam/fbloop/internal/loop"
 	"github.com/daltoniam/fbloop/internal/notify"
 	"github.com/daltoniam/fbloop/internal/slack"
@@ -39,6 +40,7 @@ Usage:
   fbloop run  [--dry-run|--shadow]  poll forever (what launchd runs)
   fbloop test-notify           send a test macOS notification and Slack reminder
   fbloop eval <thread.json>    replay a transcribed thread through the router
+  fbloop discover [--context TEXT] QUESTION   inspect worktree and PR evidence without acting
   fbloop init                  write a starter config file
   fbloop install-agent         install and load the launchd agent
 
@@ -71,6 +73,8 @@ func main() {
 		err = cmdTestNotify(ctx)
 	case "eval":
 		err = cmdEval(ctx, args)
+	case "discover":
+		err = cmdDiscover(ctx, args)
 	case "init":
 		err = cmdInit()
 	case "install-agent":
@@ -392,6 +396,8 @@ func cmdPoll(ctx context.Context, args []string, once bool) error {
 		Agent:      e.crush,
 		Alert:      e.notifier(),
 		Worktrees:  worktree.Git{},
+		Finder:     discovery.Finder{Repos: e.cfg.DiscoveryRepos},
+		Replier:    e.sb,
 		LogDir:     filepath.Join(e.dir, "logs"),
 		ShadowFile: loop.ShadowPath(e.dir),
 		Log:        e.log,

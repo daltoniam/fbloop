@@ -37,7 +37,8 @@ type Config struct {
 	Mentions Mentions `json:"mentions"`
 	// Repos are where new work can start when a mention matches no existing
 	// session.
-	Repos []Repo `json:"repos,omitempty"`
+	Repos          []Repo          `json:"repos,omitempty"`
+	DiscoveryRepos []DiscoveryRepo `json:"discovery_repos,omitempty"`
 
 	NotifyMac         bool   `json:"notify_mac"`
 	NotifySlack       bool   `json:"notify_slack_reminder"`
@@ -94,6 +95,11 @@ type Repo struct {
 	// WorktreeDir holds new worktrees (default: <path>-worktrees next to
 	// the repo).
 	WorktreeDir string `json:"worktree_dir,omitempty"`
+}
+
+type DiscoveryRepo struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
 }
 
 func Default() Config {
@@ -217,6 +223,16 @@ func (c Config) Validate() error {
 		}
 		if names[r.Name] {
 			return fmt.Errorf("config repos: duplicate name %q", r.Name)
+		}
+		names[r.Name] = true
+	}
+	names = map[string]bool{}
+	for i, r := range c.DiscoveryRepos {
+		if strings.TrimSpace(r.Name) == "" || !filepath.IsAbs(ExpandHome(r.Path)) {
+			return fmt.Errorf("config discovery_repos[%d]: name and an absolute or ~/ path are required", i)
+		}
+		if names[r.Name] {
+			return fmt.Errorf("config discovery_repos: duplicate name %q", r.Name)
 		}
 		names[r.Name] = true
 	}

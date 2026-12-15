@@ -240,6 +240,28 @@ func (s *Switchboard) Search(ctx context.Context, teamID, query string, count in
 	return out.Matches, nil
 }
 
+func (s *Switchboard) Reply(ctx context.Context, teamID, channelID, threadTS, text string) error {
+	raw, err := s.execute(ctx, "slack_send_message", withTeam(map[string]any{
+		"channel_id": channelID,
+		"thread_ts":  threadTS,
+		"text":       text,
+	}, teamID))
+	if err != nil {
+		return err
+	}
+	var out struct {
+		OK    *bool  `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := decode(raw, &out); err != nil {
+		return fmt.Errorf("slack_send_message: %w", err)
+	}
+	if out.Error != "" || (out.OK != nil && !*out.OK) {
+		return fmt.Errorf("slack_send_message failed: %s", out.Error)
+	}
+	return nil
+}
+
 // Remind creates a Slackbot reminder for the token's own user. The user is
 // passed explicitly because browser-session tokens fail with user_not_found
 // when it is omitted.

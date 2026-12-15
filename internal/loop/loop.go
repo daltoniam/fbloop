@@ -16,6 +16,7 @@ import (
 	"github.com/daltoniam/fbloop/internal/agent"
 	"github.com/daltoniam/fbloop/internal/config"
 	"github.com/daltoniam/fbloop/internal/decide"
+	"github.com/daltoniam/fbloop/internal/discovery"
 	"github.com/daltoniam/fbloop/internal/notify"
 	"github.com/daltoniam/fbloop/internal/slack"
 	"github.com/daltoniam/fbloop/internal/state"
@@ -45,6 +46,14 @@ type Alerter interface {
 	Send(ctx context.Context, a notify.Alert)
 }
 
+type MentionFinder interface {
+	Find(context.Context, discovery.Query) discovery.Result
+}
+
+type MentionReplier interface {
+	Reply(ctx context.Context, teamID, channelID, threadTS, text string) error
+}
+
 type Loop struct {
 	Cfg     config.Config
 	Store   *state.Store
@@ -54,6 +63,8 @@ type Loop struct {
 	Alert   Alerter
 	// Worktrees creates worktrees when a mention needs new work.
 	Worktrees Worktrees
+	Finder    MentionFinder
+	Replier   MentionReplier
 	LogDir    string
 	// ShadowFile is where shadow mode records what it would have done.
 	ShadowFile string

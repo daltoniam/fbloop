@@ -7,22 +7,25 @@ import (
 	"time"
 
 	"github.com/daltoniam/fbloop/internal/decide"
+	"github.com/daltoniam/fbloop/internal/discovery"
 )
 
 // ShadowEntry records what fbloop would have done in shadow mode.
 type ShadowEntry struct {
-	Time     time.Time        `json:"time"`
-	Source   string           `json:"source,omitempty"`
-	Watch    string           `json:"watch,omitempty"`
-	Worktree string           `json:"worktree,omitempty"`
-	Session  string           `json:"session,omitempty"`
-	Repo     string           `json:"repo,omitempty"`
-	Channel  string           `json:"channel,omitempty"`
-	ThreadTS string           `json:"thread_ts,omitempty"`
-	Link     string           `json:"link"`
-	Replies  []decide.Message `json:"replies"`
-	Result   decide.Result    `json:"result"`
-	Prompt   string           `json:"prompt,omitempty"`
+	Time      time.Time         `json:"time"`
+	Source    string            `json:"source,omitempty"`
+	Watch     string            `json:"watch,omitempty"`
+	Worktree  string            `json:"worktree,omitempty"`
+	Session   string            `json:"session,omitempty"`
+	Repo      string            `json:"repo,omitempty"`
+	Channel   string            `json:"channel,omitempty"`
+	ThreadTS  string            `json:"thread_ts,omitempty"`
+	Link      string            `json:"link"`
+	Replies   []decide.Message  `json:"replies"`
+	Result    decide.Result     `json:"result"`
+	Prompt    string            `json:"prompt,omitempty"`
+	Discovery *discovery.Result `json:"discovery,omitempty"`
+	Reply     string            `json:"reply,omitempty"`
 }
 
 // ShadowPath is the shadow journal (JSON lines) inside the fbloop directory.

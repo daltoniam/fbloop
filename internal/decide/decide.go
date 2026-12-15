@@ -22,7 +22,8 @@ const (
 	ActionOwner  Action = "owner"
 	ActionIgnore Action = "ignore"
 	// ActionNew starts new work in a fresh worktree (mentions only).
-	ActionNew Action = "new"
+	ActionNew   Action = "new"
+	ActionLinks Action = "links"
 )
 
 // Kind is what the feedback asks for.
@@ -70,7 +71,8 @@ type Result struct {
 	Target           string  `json:"target,omitempty"`
 	TargetConfidence float64 `json:"target_confidence,omitempty"`
 	// Repo is where new work starts (ActionNew).
-	Repo string `json:"repo,omitempty"`
+	Repo            string `json:"repo,omitempty"`
+	UnmatchedAnswer bool   `json:"-"`
 }
 
 // UrgencyLabel maps the 0..2 urgency score to a word.

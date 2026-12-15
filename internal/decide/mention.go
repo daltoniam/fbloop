@@ -66,7 +66,7 @@ func mentionQuestions(req MentionRequest) []question {
 	for _, t := range req.Targets {
 		targets = append(targets, map[string]string{"value": t.Key, "description": t.Description})
 	}
-	targets = append(targets, map[string]string{"value": TargetNew, "description": "None of the work listed: it needs new work in a fresh worktree."})
+	targets = append(targets, map[string]string{"value": TargetNew, "description": "None of the registered sessions listed match, including questions about existing work that has no registered session."})
 	qs = append(qs, question{
 		"type":         "choice",
 		"name":         "target",
@@ -146,10 +146,14 @@ func RouteMention(answers []answer, th Thresholds, repos []string) Result {
 	if target.Confidence < th.TargetConfidence {
 		return owner(fmt.Sprintf("%s, but only %.0f%% sure which work it is about", describe(r.Kind), target.Confidence*100))
 	}
+	if choice == "" {
+		return owner("the router returned an invalid target")
+	}
 	if choice != TargetNew {
 		r.Target = choice
 		return r
 	}
+	r.UnmatchedAnswer = r.Kind == KindAnswer
 	switch {
 	case len(repos) == 0:
 		return owner(describe(r.Kind) + " for new work, but no repos are configured")
