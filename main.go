@@ -34,8 +34,8 @@ Usage:
   fbloop unwatch <id|permalink>
   fbloop pause <id> | resume <id>
   fbloop list
-  fbloop once [--dry-run]      poll every watch once and exit
-  fbloop run  [--dry-run]      poll forever (what launchd runs)
+  fbloop once [--dry-run|--shadow]  poll every watch once and exit
+  fbloop run  [--dry-run|--shadow]  poll forever (what launchd runs)
   fbloop test-notify           send a test macOS notification and Slack reminder
   fbloop eval <thread.json>    replay a transcribed thread through the router
   fbloop init                  write a starter config file
@@ -357,6 +357,7 @@ func (e *env) notifier() *notify.Notifier {
 func cmdPoll(ctx context.Context, args []string, once bool) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	dry := fs.Bool("dry-run", false, "route and log only; do not run Crush, notify, or advance cursors")
+	shadow := fs.Bool("shadow", false, "route, record what would happen in shadow.jsonl, and advance cursors; never run Crush or send reminders")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -368,15 +369,19 @@ func cmdPoll(ctx context.Context, args []string, once bool) error {
 	if *dry {
 		e.cfg.DryRun = true
 	}
+	if *shadow {
+		e.cfg.Shadow = true
+	}
 	l := &loop.Loop{
-		Cfg:     e.cfg,
-		Store:   e.store,
-		Slack:   e.sb,
-		Decider: decide.New(e.cfg.OpenAIBaseURL, e.cfg.OpenAIAPIKey, e.cfg.DecisionsModel),
-		Agent:   e.crush,
-		Alert:   e.notifier(),
-		LogDir:  filepath.Join(e.dir, "logs"),
-		Log:     e.log,
+		Cfg:        e.cfg,
+		Store:      e.store,
+		Slack:      e.sb,
+		Decider:    decide.New(e.cfg.OpenAIBaseURL, e.cfg.OpenAIAPIKey, e.cfg.DecisionsModel),
+		Agent:      e.crush,
+		Alert:      e.notifier(),
+		LogDir:     filepath.Join(e.dir, "logs"),
+		ShadowFile: loop.ShadowPath(e.dir),
+		Log:        e.log,
 	}
 	if once {
 		l.Once(ctx)

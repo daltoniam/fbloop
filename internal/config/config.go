@@ -39,6 +39,10 @@ type Config struct {
 	// DryRun routes messages and logs what would happen without running
 	// Crush, sending notifications, or advancing watch cursors.
 	DryRun bool `json:"dry_run,omitempty"`
+	// Shadow routes new replies, records what it would have done in
+	// shadow.jsonl, and advances watch cursors, but never runs Crush or
+	// sends reminders. Failures still raise a macOS notification.
+	Shadow bool `json:"shadow,omitempty"`
 }
 
 // Thresholds decide when the agent may act without the owner.
@@ -143,6 +147,9 @@ func applyEnv(cfg *Config) {
 	}
 	if os.Getenv("FBLOOP_DRY_RUN") == "1" {
 		cfg.DryRun = true
+	}
+	if os.Getenv("FBLOOP_SHADOW") == "1" {
+		cfg.Shadow = true
 	}
 }
 

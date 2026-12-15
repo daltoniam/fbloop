@@ -1,0 +1,41 @@
+package loop
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/daltoniam/fbloop/internal/decide"
+)
+
+// ShadowEntry records what fbloop would have done in shadow mode.
+type ShadowEntry struct {
+	Time     time.Time        `json:"time"`
+	Watch    string           `json:"watch"`
+	Worktree string           `json:"worktree"`
+	Session  string           `json:"session"`
+	Link     string           `json:"link"`
+	Replies  []decide.Message `json:"replies"`
+	Result   decide.Result    `json:"result"`
+	Prompt   string           `json:"prompt,omitempty"`
+}
+
+// ShadowPath is the shadow journal (JSON lines) inside the fbloop directory.
+func ShadowPath(dir string) string { return filepath.Join(dir, "shadow.jsonl") }
+
+func (l *Loop) journal(e ShadowEntry) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := os.OpenFile(l.ShadowFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // path under the fbloop config dir
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(data, '\n'))
+	return err
+}

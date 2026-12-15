@@ -31,8 +31,19 @@ fbloop watch <permalink> [--session ID] [--cwd DIR] [--note TEXT] [--team T] [--
 fbloop watch --channel C123 --ts 1700000000.000100 ...
 fbloop list | unwatch <id> | pause <id> | resume <id>
 fbloop once --dry-run              # route new replies and log the decision; act on nothing
+fbloop run --shadow                # route and record what it would do; never runs Crush or reminds you
 fbloop run
 ```
+
+## Shadow mode
+
+Set `"shadow": true` in the config (or pass `--shadow`, or `FBLOOP_SHADOW=1`) to run the full loop without acting. Each routed reply is recorded in `~/.config/fbloop/shadow.jsonl` with the decision, scores, and the exact prompt Crush would have received, and the watch cursor advances so nothing is routed twice. No Crush runs, no Slack reminders, no Slack posts. Failures (for example out of OpenAI credits) still raise a macOS notification.
+
+```bash
+jq -c '{time, action: .result.action, reason: .result.reason, reply: .replies[0].text}' ~/.config/fbloop/shadow.jsonl
+```
+
+Turn `shadow` off when the decisions look right. `--dry-run` is stricter: it does not advance cursors either, so the same replies are routed again on every poll.
 
 Run transcripts: `~/.config/fbloop/logs/<watch>/`. Daemon log: `~/.config/fbloop/fbloop.log`.
 

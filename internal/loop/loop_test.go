@@ -2,9 +2,12 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -308,5 +311,39 @@ func TestRoutingErrorAlertsOncePerHour(t *testing.T) {
 	}
 	if w := h.get(t); w.LastTS != w.ThreadTS {
 		t.Fatal("cursor must not advance when routing fails")
+	}
+}
+
+func TestShadowRecordsWithoutActing(t *testing.T) {
+	h := newHarness(t)
+	h.loop.Cfg.Shadow = true
+	h.loop.ShadowFile = filepath.Join(t.TempDir(), "shadow.jsonl")
+	h.dec.res = decide.Result{Action: decide.ActionAgent, Kind: decide.KindChange, Confidence: 0.9, Reason: "a change request"}
+	ts := h.slack.post("UTEAM", "Can the button be blue?")
+
+	h.loop.Once(context.Background())
+
+	if len(h.ag.prompts) != 0 || len(h.alert.alerts) != 0 || len(h.slack.reminds) != 0 {
+		t.Fatal("shadow mode must not run Crush or notify")
+	}
+	w := h.get(t)
+	if w.LastTS != ts || w.LastRun == nil || w.LastRun.Outcome != "shadow_agent" {
+		t.Fatalf("cursor/outcome not recorded: %+v %+v", w.LastTS, w.LastRun)
+	}
+	data, err := os.ReadFile(h.loop.ShadowFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry ShadowEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Result.Action != decide.ActionAgent || !strings.Contains(entry.Prompt, "Can the button be blue?") || len(entry.Replies) != 1 {
+		t.Fatalf("journal entry %+v", entry)
+	}
+
+	h.loop.Once(context.Background())
+	if len(h.dec.calls) != 1 {
+		t.Fatal("shadow mode must not re-route handled replies")
 	}
 }

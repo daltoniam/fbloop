@@ -44,8 +44,10 @@ type Loop struct {
 	Agent   Agent
 	Alert   Alerter
 	LogDir  string
-	Log     *slog.Logger
-	Now     func() time.Time
+	// ShadowFile is where shadow mode records what it would have done.
+	ShadowFile string
+	Log        *slog.Logger
+	Now        func() time.Time
 
 	mu       sync.Mutex
 	running  map[string]bool
@@ -73,7 +75,7 @@ func (l *Loop) init() {
 func (l *Loop) Run(ctx context.Context) error {
 	l.init()
 	interval := l.Cfg.PollIntervalDuration()
-	l.Log.Info("fbloop running", "switchboard", l.Cfg.SwitchboardURL, "interval", interval, "dry_run", l.Cfg.DryRun)
+	l.Log.Info("fbloop running", "switchboard", l.Cfg.SwitchboardURL, "interval", interval, "dry_run", l.Cfg.DryRun, "shadow", l.Cfg.Shadow)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -323,6 +325,28 @@ func (l *Loop) Process(ctx context.Context, w *state.Watch) error {
 	first := b.Pending[0]
 	link := slack.Permalink(domain, w.ChannelID, first.TS, w.ThreadTS)
 	resume := fmt.Sprintf("crush --cwd %s --session %s", shellQuote(w.Worktree), w.SessionID)
+
+	if l.Cfg.Shadow {
+		entry := ShadowEntry{
+			Time:     now,
+			Watch:    w.ID,
+			Worktree: w.Worktree,
+			Session:  w.SessionID,
+			Link:     link,
+			Replies:  toDecision(b.Pending, w, me.UserID),
+			Result:   res,
+		}
+		if res.Action == decide.ActionAgent {
+			entry.Prompt = BuildPrompt(w, b.Pending, me.UserID, res, link)
+		}
+		if err := l.journal(entry); err != nil {
+			log.Warn("write shadow journal", "err", err)
+		}
+		log.Info("shadow: would have", "action", res.Action)
+		return l.advance(w.ID, b.NewestTS, func(w *state.Watch) {
+			w.LastRun = &state.Run{Started: now, Finished: now, Outcome: "shadow_" + string(res.Action), Summary: res.Reason}
+		})
+	}
 
 	switch res.Action {
 	case decide.ActionIgnore:
